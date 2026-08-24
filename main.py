@@ -1,12 +1,8 @@
 import logging
 import os
-from datetime import date, datetime, timedelta, timezone
-from enum import Enum
 from html import escape
 
-import httpx
 from dotenv import load_dotenv
-from pydantic import BaseModel
 from telegram import (
     BotCommand,
     InlineKeyboardButton,
@@ -16,10 +12,15 @@ from telegram import (
 )
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 
+from handle_database import create_sub, delete_sub, get_all_subscribers
+from schemas import CurrencyOptions
+from service import get_currency_rate, get_rates
+from utils import get_time
+
 load_dotenv()
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
-API_URL = os.getenv("API_URL", "")
+
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.WARNING
 )
@@ -28,56 +29,10 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
-class Currency(BaseModel):
-    code: str
-    name: str
-
-
-class CurrencyRate(BaseModel):
-    exchangeRate: float
-    creationDate: date
-    currency: Currency
-
-
-class RatesResponse(BaseModel):
-    dolar: CurrencyRate
-    euro: CurrencyRate
-    lira: CurrencyRate
-    rublo: CurrencyRate
-
-
-class CurrencyOptions(str, Enum):
-    all = "all"
-    dolar = "dolar"
-    euro = "euro"
-    lira = "lira"
-    rublo = "rublo"
-
-
-async def get_api_response() -> RatesResponse | None:
-    async with httpx.AsyncClient() as client:
-        response = await client.get(f"{API_URL}/rates/")
-        if response.is_error:
-            return None
-
-    return RatesResponse(**response.json())
-
-
-async def get_currency_rate(
-    currency: CurrencyOptions,
-) -> CurrencyRate | RatesResponse | None:
-    exchange_rates = await get_api_response()
-    if not exchange_rates:
-        return None
-
-    if currency == CurrencyOptions.all:
-        return exchange_rates
-
-    return getattr(exchange_rates, currency)
-
-
 ## Comandos
 async def start(update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Welcome and start command"""
+
     commands = await _context.bot.get_my_commands()
 
     username = escape(update.effective_user.username or "")
@@ -93,10 +48,10 @@ async def rates(update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
     keyboards = [
         [InlineKeyboardButton("Todas las tasas", callback_data="all")],
         [
-            InlineKeyboardButton("Dolar", callback_data="dolar"),
-            InlineKeyboardButton("Euro", callback_data="euro"),
-            InlineKeyboardButton("Lira", callback_data="lira"),
-            InlineKeyboardButton("Rublo", callback_data="rublo"),
+            InlineKeyboardButton("🇺🇸 Dólar", callback_data="dolar"),
+            InlineKeyboardButton("🇪🇺 Euro", callback_data="euro"),
+            InlineKeyboardButton("🇹🇷 Lira", callback_data="lira"),
+            InlineKeyboardButton("🇷🇺 Rublo", callback_data="rublo"),
         ],
     ]
 
@@ -113,6 +68,25 @@ async def currency_button(update: Update, _context: ContextTypes.DEFAULT_TYPE) -
         await query.edit_message_text("<i>Comando incorrecto.</i>", parse_mode="HTML")
         return
 
+    if query.data == CurrencyOptions.all:
+        rates = await get_rates()
+        if not rates:
+            await query.edit_message_text(
+                "<i>Error consultando la tasa de cambio.</i>", parse_mode="HTML"
+            )
+            return
+
+        text = (
+            "<b>Tasas de cambio:</b>\n\n"
+            f"🇺🇸 <b>Dólar:</b> {rates.dolar.exchangeRate} Bs\n"
+            f"🇪🇺 <b>Euro:</b> {rates.euro.exchangeRate} Bs\n"
+            f"🇹🇷 <b>Lira:</b> {rates.lira.exchangeRate} Bs\n"
+            f"🇷🇺 <b>Rublo:</b> {rates.rublo.exchangeRate} Bs"
+        )
+        await query.answer()
+        await query.edit_message_text(text=text, parse_mode="HTML")
+        return
+
     rate = await get_currency_rate(query.data)
     if not rate:
         await query.edit_message_text(
@@ -121,27 +95,8 @@ async def currency_button(update: Update, _context: ContextTypes.DEFAULT_TYPE) -
         return
 
     await query.answer()
-
-    if isinstance(rate, RatesResponse):
-        text = (
-            "<b>Tasas de cambio:</b>\n\n"
-            f"🇺🇸 <b>Dólar:</b> {rate.dolar.exchangeRate} Bs\n"
-            f"🇪🇺 <b>Euro:</b> {rate.euro.exchangeRate} Bs\n"
-            f"🇹🇷 <b>Lira:</b> {rate.lira.exchangeRate} Bs\n"
-            f"🇷🇺 <b>Rublo:</b> {rate.rublo.exchangeRate} Bs"
-        )
-        await query.edit_message_text(text=text, parse_mode="HTML")
-        return
-
-    currency_names = {
-        "dolar": "Dólar",
-        "euro": "Euro",
-        "lira": "Lira",
-        "rublo": "Rublo",
-    }
-    name = currency_names.get(query.data, query.data)
     await query.edit_message_text(
-        text=f"<b>Tasa del {name}:</b> {rate.exchangeRate} Bs",
+        text=f"<b>Tasa del {rate.currency.name}:</b> {rate.exchangeRate} Bs",
         parse_mode="HTML",
     )
 
@@ -149,17 +104,19 @@ async def currency_button(update: Update, _context: ContextTypes.DEFAULT_TYPE) -
 async def daily_message(context: ContextTypes.DEFAULT_TYPE):
     job = context.job
 
-    rates = await get_currency_rate(CurrencyOptions.all)
-    if isinstance(rates, RatesResponse):
-        text = (
-            "<b>Tasas de cambio:</b>\n\n"
-            f"🇺🇸 <b>Dólar:</b> {rates.dolar.exchangeRate} Bs\n"
-            f"🇪🇺 <b>Euro:</b> {rates.euro.exchangeRate} Bs\n"
-            f"🇹🇷 <b>Lira:</b> {rates.lira.exchangeRate} Bs\n"
-            f"🇷🇺 <b>Rublo:</b> {rates.rublo.exchangeRate} Bs"
-        )
+    exchange_rates = await get_rates()
+    if not exchange_rates:
+        return
 
-    await context.bot.send_message(chat_id=job.chat_id, text=text)
+    text = (
+        "<b>Tasas de cambio:</b>\n\n"
+        f"🇺🇸 <b>Dólar:</b> {exchange_rates.dolar.exchangeRate} Bs\n"
+        f"🇪🇺 <b>Euro:</b> {exchange_rates.euro.exchangeRate} Bs\n"
+        f"🇹🇷 <b>Lira:</b> {exchange_rates.lira.exchangeRate} Bs\n"
+        f"🇷🇺 <b>Rublo:</b> {exchange_rates.rublo.exchangeRate} Bs"
+    )
+
+    await context.bot.send_message(chat_id=job.chat_id, text=text, parse_mode="HTML")
 
 
 async def remove_jobs(name: str, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -172,28 +129,60 @@ async def remove_jobs(name: str, context: ContextTypes.DEFAULT_TYPE) -> bool:
     return True
 
 
-async def set_daily_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def subscribe(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_message.chat_id
-
     try:
-        jobs_removed = await remove_jobs(chat_id, context)
-        ve_timezone = timezone(timedelta(hours=-4))
-        ve_time = datetime.now(ve_timezone).time(hour=10)
+        await remove_jobs(str(chat_id), context)
+        await delete_sub(chat_id)
+        ve_time = get_time()
         context.job_queue.run_daily(
             callback=daily_message, time=ve_time, chat_id=chat_id, name=str(chat_id)
         )
-        await update.message.reply_text("Recordatorio registrado exitosamente.")
-    except ValueError as e:
+        # Create the record in the DB
+        await create_sub(chat_id)
+
+        await update.message.reply_text(
+            "Recordatorio registrado exitosamente. Las notificaciones se enviaran todos los dias a las 8:00 AM"
+        )
+    except Exception as e:
         logger.error(e)
         await update.message.reply_text("Error configurando el recordatorio.")
 
 
+async def unsubscribe(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_message.chat_id
+    try:
+        await remove_jobs(str(chat_id), context)
+        await delete_sub(chat_id)
+        await update.message.reply_text(
+            "Desuscrito exitosamente, ya no te llegaran notificaciones diarias."
+        )
+    except Exception as e:
+        logger.error(e)
+        await update.message.reply_text("Error al desuscribirte.")
+
+
 async def post_init(app: Application):
+    subscribers = await get_all_subscribers()
+    ve_time = get_time()
+    for sub in subscribers:
+        app.job_queue.run_daily(
+            daily_message, time=ve_time, chat_id=sub.chat_id, name=str(sub.chat_id)
+        )
+
     await app.bot.set_my_commands(
         [
             BotCommand("start", description="Comienza el chat"),
             BotCommand("help", description="Ayuda"),
             BotCommand("rates", description="Retorna todas las tasas de cambio"),
+            BotCommand(
+                "subscribe",
+                description="Subscribirse a notificaciones diarias de las tasas de cambio.",
+            ),
+            BotCommand(
+                "unsubscribe",
+                description="Desuscribirse de las notificaciones diarias.",
+            ),
         ]
     )
 
@@ -205,6 +194,8 @@ def main():
 
     app.add_handler(CommandHandler(["start", "help"], start))
     app.add_handler(CommandHandler("rates", rates))
+    app.add_handler(CommandHandler("subscribe", subscribe))
+    app.add_handler(CommandHandler("unsubscribe", unsubscribe))
     app.add_handler(CallbackQueryHandler(currency_button))
 
     app.run_polling(allowed_updates=Update.ALL_TYPES)

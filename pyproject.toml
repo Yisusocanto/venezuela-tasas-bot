@@ -5,11 +5,14 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "alembic>=1.19.1",
+    "asyncpg>=0.31.0",
     "httpx>=0.28.1",
     "pydantic>=2.13.4",
     "python-dotenv>=1.2.3",
     "python-telegram-bot[job-queue]>=22.8",
     "requests>=2.34.2",
+    "sqlalchemy[asyncio]>=2.0.52",
 ]
 
 [dependency-groups]
